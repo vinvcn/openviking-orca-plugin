@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Report QA rollout blockers without editing Orca, logging in or sending a prompt."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--prefix', required=True, type=Path)
+prefix = parser.parse_args().prefix.absolute()
+subprocess.run([Path(__file__).resolve().with_name('doctor'), '--prefix', prefix], check=True)
+env = {k: os.environ[k] for k in ('HOME', 'PATH')}
+policy = json.loads((prefix/'policy.json').read_text())
+blocked = []
+
+def require(condition, label):
+    print('PASS' if condition else 'BLOCK', label)
+    if not condition:
+        blocked.append(label)
+
+def bot(verb):
+    proc = subprocess.run(['orca-ide','bot',verb,'--bot','测试工程师','--json'],
+                          env=env, capture_output=True, timeout=20)
+    if proc.returncode:
+        raise SystemExit('Could not query Orca bot '+verb)
+    data = json.loads(proc.stdout)
+    if not data.get('ok'):
+        raise SystemExit('Orca query failed')
+    return data['result']
+
+tools = bot('tools')
+require(tools['agent']=='codex', 'QA uses Codex')
+for key in ('own','inherited'):
+    names = [item['name'] for item in tools[key]]
+    conflict = any('viking' in name.lower() for name in names)
+    if key=='own':
+        require(not conflict, 'no bot-owned OpenViking server')
+    else:
+        print('Inherited OpenViking present:', conflict, '(check effective catalog after isolation)')
+chats = [c for c in bot('chats')['chats'] if not c['closed']]
+roots = [c['id'] for c in chats if c['home']]
+selected = set(policy['allowedRootSessions'])
+require(len(roots)==1 and roots[0] in selected and selected <= {c['id'] for c in chats}
+        and not selected.intersection(policy['disabledSessions']), 'QA home and selected open QA chats only')
+require(policy.get('isolatedAgentHomes') is True, 'isolated agent homes')
+require(policy['enabled'], 'adapter enabled')
+preserved = len(roots)==1 and roots[0] in policy.get('preserveCodexHistorySessions',[])
+shared = policy.get('sharedCodexHome',False)
+home = Path.home()/'.openviking' if shared else prefix
+if preserved:
+    home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex')
+    print('Checking original Codex home. Runtime may provide a different CODEX_HOME.')
+for part in (() if preserved else (('orca-codex',) if shared else ('profiles', 'qa-bot', 'codex'))):
+    home /= part
+    if home.is_symlink() or not home.is_dir() or home.stat().st_uid!=os.getuid() or home.stat().st_mode & 0o077:
+        raise SystemExit('BLOCK missing or unsafe QA profile')
+with tempfile.TemporaryDirectory() as cwd:
+    status = subprocess.run(['codex','login','status'], env=dict(env,CODEX_HOME=str(home)),
+                            cwd=cwd, capture_output=True, timeout=15)
+    require(status.returncode==0, 'Codex reports signed in')
+if blocked:
+    raise SystemExit(1)
+print('Preflight passed. Runtime routing and live worker still require verification.')

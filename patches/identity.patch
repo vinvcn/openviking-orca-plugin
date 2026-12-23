@@ -1,0 +1,189 @@
+--- a/agent-hook-plugin/lib/mcp-proxy-core.mjs
++++ b/agent-hook-plugin/lib/mcp-proxy-core.mjs
+@@ -355,7 +355,9 @@
+     const controller = new AbortController();
+     const timer = setTimeout(() => controller.abort(), timeoutMs);
+     try {
++      if (!(await admit())) throw Error("Orca identity unavailable");
+       const res = await fetchImpl(proxyConfig.mcpUrl, {
++        redirect: "error",
+         method: "POST",
+         headers: headersForRequest(includeSession),
+         body: JSON.stringify(message),
+@@ -385,7 +387,9 @@
+     const controller = new AbortController();
+     const timer = setTimeout(() => controller.abort(), DELETE_TIMEOUT_MS);
+     try {
++      if (!(await admit())) return;
+       await fetchImpl(proxyConfig.mcpUrl, {
++        redirect: "error",
+         method: "DELETE",
+         headers: headersForRequest(true),
+         signal: controller.signal,
+@@ -471,6 +475,10 @@
+     }
+
+     try {
++      if (!(await admit())) {
++        if (expectsResponse) await writeMessage(errorResponse(message.id,-32003,"Orca identity unavailable"));
++        return;
++      }
+       const localResult = await callLocalTool(message);
+       if (localResult !== null) {
+         if (expectsResponse) {
+@@ -493,6 +501,11 @@
+         return;
+       }
+       for (const outbound of result.messages) {
++        if (message.method === "initialize" && outbound.result) {
++          const advice = await memoryInstructions();
++          if (advice.instructions) outbound.result.instructions =
++            [outbound.result.instructions, advice.instructions].filter(Boolean).join("\n");
++        }
+         await writeMessage(appendLocalTools(message, outbound));
+       }
+     } catch (err) {
+@@ -553,3 +566,5 @@
+
+   return { start, handleMessage, parseSseMessages, closeSession };
+ }
++
++import {admit,memoryInstructions} from "./binding.mjs";
+--- a/agent-hook-plugin/lib/ov-http.mjs
++++ b/agent-hook-plugin/lib/ov-http.mjs
+@@ -24,6 +24,7 @@
+  * `identityHeaders` overrides `cfg.sendIdentityHeaders` for the callers that
+  * decide per request rather than per config — the doctor probes both ways.
+  */
++import {admit,pilotHeaders} from "./binding.mjs";
+ export function buildOvHeaders(cfg = {}, { actorPeerId = "", identityHeaders, extraHeaders } = {}) {
+   const identity = identityHeaders === undefined ? Boolean(cfg.sendIdentityHeaders) : Boolean(identityHeaders);
+   const headers = { "Content-Type": "application/json" };
+@@ -32,7 +33,7 @@
+   if (identity && cfg.user) headers["X-OpenViking-User"] = cfg.user;
+   if (actorPeerId) headers["X-OpenViking-Actor-Peer"] = actorPeerId;
+   if (cfg.userAgent) headers["User-Agent"] = cfg.userAgent;
+-  return { ...headers, ...extraHeaders };
++  return { ...headers, ...extraHeaders, ...pilotHeaders() };
+ }
+
+ function responseTraceId(body) {
+@@ -68,6 +69,7 @@
+   // harness by hand is how the header blocks drifted in the first place.
+   const resolvedExtraHeaders = extraHeaders ?? parseExtraHeaders(process.env.OPENVIKING_EXTRA_HEADERS);
+   return async function fetchJSON(path, init = {}, options = {}) {
++    if (!(await admit())) return {ok:false,status:403};
+     const timeoutMs = Math.max(minTimeoutMs, Number(options.timeoutMs) || Number(defaultTimeoutMs) || 0);
+     const controller = new AbortController();
+     const signals = [controller.signal, options.signal, init.signal].filter(Boolean);
+@@ -87,7 +89,7 @@
+         }),
+         ...(init.headers || {}),
+       };
+-      const response = await fetch(`${baseUrl}${path}`, { ...init, headers, signal });
++      const response = await fetch(`${baseUrl}${path}`, { ...init, redirect:"error", headers, signal });
+       const body = await response.json().catch((error) => {
+         if (!(error instanceof SyntaxError)) throw error;
+         return null;
+--- a/agent-hook-plugin/lib/plugin-config.mjs
++++ b/agent-hook-plugin/lib/plugin-config.mjs
+@@ -282,8 +282,10 @@
+     config.effectivePeer = effectivePeer;
+     config.legacyPeerId = effectivePeer.legacyPeerId;
+   }
+-  return config;
+-}
++  return pilotConfig(config);
++}
++
++import {pilotConfig} from "./binding.mjs";
+
+ const REWRITE_MODES = new Set(["off", "client", "server", "auto"]);
+
+--- a/agent-hook-plugin/scripts/hook.mjs
++++ b/agent-hook-plugin/scripts/hook.mjs
+@@ -5,5 +5,7 @@
+
+ const hostId = process.argv[3] || process.env.OPENVIKING_HOOK_SOURCE || "";
+ const host = await loadHost(hostId);
+-if (host) await runHookProcess(host);
++import {admit} from "../lib/binding.mjs";
++if (!(await admit())) process.stdout.write("{}");
++else if (host) await runHookProcess(host);
+ else process.stderr.write(`openviking: no hook adapter for ${hostId || "?"}\n`);
+--- a/agent-hook-plugin/servers/mcp-proxy.mjs
++++ b/agent-hook-plugin/servers/mcp-proxy.mjs
+@@ -43,7 +43,8 @@
+   }
+ }
+
+-if (isDirectRun()) {
++import {access} from "../lib/binding.mjs";
++if (isDirectRun() && await access() !== "off") {
+   const host = await loadHost(process.env.OPENVIKING_HOOK_SOURCE || "");
+   createOpenVikingMcpProxy({
+     readConfig: (env) => readProxyConfig(env, host?.id || "agent-hook", host?.config),
+--- a/pi-coding-agent-extension/index.ts
++++ b/pi-coding-agent-extension/index.ts
+@@ -45,7 +45,9 @@
+   },
+ };
+
++import {access} from "./shared/binding.mjs";
+ export default async function (pi: ExtensionAPI) {
++  if (await access() === "off") return;
+   // --- Load config ---
+   const cwd = process.cwd();
+   const config = loadConfig(cwd);
+--- a/pi-coding-agent-extension/lib/mcp-bridge.mjs
++++ b/pi-coding-agent-extension/lib/mcp-bridge.mjs
+@@ -1,5 +1,6 @@
+ /** Official MCP client with pi's connection lifecycle and result conversion. */
+-import { Client, ProtocolError, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
++import { Client, ProtocolError, StreamableHTTPClientTransport } from "../sdk.mjs";
++import {admit} from "../shared/binding.mjs";
+ import { buildOvHeaders } from "../shared/ov-http.mjs";
+ import { toPiResult } from "./mcp-result.mjs";
+
+@@ -34,7 +35,7 @@
+     void previous?.client.close();
+     state.connected = false;
+     const client = new Client(clientInfo, { supportedProtocolVersions: [MCP_PROTOCOL_VERSION] });
+-    const transport = new StreamableHTTPClientTransport(new URL(cfg.mcpUrl), { requestInit: { headers } });
++    const transport = new StreamableHTTPClientTransport(new URL(cfg.mcpUrl), { requestInit: { headers, redirect:"error" } });
+     const current = { key, client, ready: null };
+     connection = current;
+     client.onclose = () => {
+@@ -66,6 +67,7 @@
+
+   async function connect(budgetMs = DEFAULT_HANDSHAKE_BUDGET_MS) {
+     try {
++      if (!(await admit())) throw Error("Orca identity unavailable");
+       await open(readConfig(), budgetMs).ready;
+     } catch (error) {
+       // MCP failure must not prevent REST recall and session capture.
+@@ -75,6 +77,7 @@
+   }
+
+   async function callTool(name, args, { signal } = {}) {
++    if (!(await admit())) throw Error("Orca identity unavailable");
+     signal?.throwIfAborted();
+     const cfg = readConfig();
+     const timeout = cfg.timeoutMs || DEFAULT_TIMEOUT_MS;
+@@ -84,6 +87,7 @@
+     let result;
+     try {
+       const client = await waitFor(current.ready, callSignal);
++      if (!(await admit())) throw Error("Orca identity unavailable");
+       result = await client.callTool({ name, arguments: args }, { signal: callSignal, timeout });
+     } catch (error) {
+       // Protocol/tool errors and user cancellation do not invalidate a connection.
+--- a/pi-coding-agent-extension/tools.ts
++++ b/pi-coding-agent-extension/tools.ts
+@@ -1,5 +1,5 @@
+ /** Register the server's tool catalogue once per pi session. */
+-import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
++import { AjvJsonSchemaValidator } from "./sdk.mjs";
+ import type { McpBridge } from "./lib/mcp-bridge.mjs";
+
+ export const TOOL_NAME_PREFIX = "openviking_";

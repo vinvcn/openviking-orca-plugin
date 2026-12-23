@@ -1,0 +1,20 @@
+{
+  "allMappedBotChats": false,
+  "allowedRootSessions": [],
+  "isolatedAgentHomes": false,
+  "sharedCodexHome": false,
+  "filterCodexThreadMcp": false,
+  "filterQaThreadMcp": false,
+  "preserveCodexHistorySessions": [],
+  "recallPilotRoots": [],
+  "memoryGuidanceRoots": [],
+  "memoryGuidanceBotsOnly": false,
+  "memoryGuidanceWorkersOnly": false,
+  "recallDiagnostics": false,
+  "enabled": false,
+  "disabledSessions": [],
+  "bots": {
+    "全栈工程师": "fullstack-bot",
+    "测试工程师": "qa-bot"
+  }
+}

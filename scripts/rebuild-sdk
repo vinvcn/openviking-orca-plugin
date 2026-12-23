@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+out=${1:?Supply a new output directory for review}
+mkdir "$out"
+cp upstream/examples/pi-coding-agent-extension/package*.json scripts/sdk-entry.ts "$out/"
+cd "$out"
+npm ci --ignore-scripts --no-fund --no-audit
+bun --no-install build sdk-entry.ts --target=bun --outfile=sdk.mjs
+gzip -n -9 -c sdk.mjs >sdk.mjs.gz
+sha256sum sdk.mjs.gz | cut -d' ' -f1 >sdk.sha256

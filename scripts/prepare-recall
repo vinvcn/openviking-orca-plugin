@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Prepare only this release's worker hook. No edits to a user Codex home."""
+
+import argparse, json, os, select, shlex, shutil, subprocess, tempfile, time
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--prefix", required=True, type=Path)
+prefix = parser.parse_args().prefix.resolve()
+if (prefix / ".orca-openviking-v1").read_text() != str(prefix):
+    raise SystemExit("Unknown installation")
+release = (prefix / "current").resolve()
+if (
+    release.parent != prefix / "releases"
+    or (release / "recall.mjs").read_bytes()
+    != (Path(__file__).resolve().parents[1] / "launcher/recall.mjs").read_bytes()
+):
+    raise SystemExit("Unexpected recall entry")
+command = shlex.join([shutil.which("node"), str(release / "recall.mjs"), "--hook"])
+setting = (
+    'hooks.UserPromptSubmit=[{hooks=[{type="command",command='
+    + json.dumps(command, ensure_ascii=False)
+    + ",timeout=9}]}]"
+)
+
+
+def check(args):
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(HOME=tmp, CODEX_HOME=tmp, PATH=os.environ["PATH"])
+        with subprocess.Popen(
+            ["codex", "-c", setting, *args, "app-server"],
+            cwd=tmp,
+            env=env,
+            stdin=-1,
+            stdout=-1,
+            stderr=-3,
+            bufsize=0,
+        ) as p:
+            try:
+                for i, m, v in [
+                    (
+                        1,
+                        "initialize",
+                        dict(
+                            clientInfo=dict(name="qa-recall", version="1"),
+                            capabilities={"experimentalApi": True},
+                        ),
+                    ),
+                    (None, "initialized", {}),
+                    (2, "hooks/list", dict(cwds=[tmp])),
+                ]:
+                    p.stdin.write(
+                        (
+                            json.dumps(
+                                dict(method=m, params=v, **({"id": i} if i else {}))
+                            )
+                            + "\n"
+                        ).encode()
+                    )
+                    if not i:
+                        continue
+                    until = time.monotonic() + 10
+                    while select.select(
+                        [p.stdout], [], [], max(0, until - time.monotonic())
+                    )[0]:
+                        raw = p.stdout.readline()
+                        if not raw:
+                            raise RuntimeError("Codex exited")
+                        reply = json.loads(raw)
+                        if reply.get("id") == i:
+                            break
+                    else:
+                        raise RuntimeError("hooks/list timeout")
+                hooks = reply["result"]["data"][0]["hooks"]
+                (entry,) = [
+                    h
+                    for h in hooks
+                    if h["source"] == "sessionFlags"
+                    and h["command"] == command
+                    and h["eventName"] == "userPromptSubmit"
+                ]
+                return entry
+            finally:
+                p.stdin.close()
+                try:
+                    p.wait(3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
+entry = check([])
+trust = (
+    "hooks.state={"
+    + json.dumps(entry["key"])
+    + "={trusted_hash="
+    + json.dumps(entry["currentHash"])
+    + "}}"
+)
+if check(["-c", trust])["trustStatus"] != "trusted":
+    raise SystemExit("Unconfirmed hook")
+(release / "recall-flags.json").write_text(json.dumps([setting, trust]))
+print("Verified session-only UserPromptSubmit for", release.name)

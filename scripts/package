@@ -1,0 +1,27 @@
+#!/bin/sh
+# Archive committed sources only. Run outside deployment directories.
+set -eu
+cd "$(dirname "$0")/.."
+test -z "$(git status --porcelain)" || { echo "Commit changes before packaging" >&2; exit 1; }
+version=$(cat VERSION)
+name="orca-openviking-$version"
+mkdir -p dist
+out="dist/$name.tar.gz"
+git archive --format=tar.gz --prefix="$name/" -o "$out" HEAD
+(cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256" && sha256sum -c "$name.tar.gz.sha256")
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+tar -xzf "$out" -C "$tmp"
+cd "$tmp/$name"
+prefix="$tmp/test install"
+scripts/install --native --prefix "$prefix"
+scripts/doctor --prefix "$prefix"
+first=$(readlink "$prefix/current")
+cmp VERSION "$prefix/current/VERSION"
+cmp config/policy.json "$prefix/policy.json"
+scripts/install --prefix "$prefix"
+test "$(readlink "$prefix/current")" != "$first"
+scripts/rollback --prefix "$prefix"
+test "$(readlink "$prefix/current")" = "$first"
+scripts/doctor --prefix "$prefix"
+cmp config/policy.json "$prefix/policy.json"
