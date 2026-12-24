@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,8 @@ def conflict(agent, args, home, suppress=()):
             if cfg.exists() and (LEGACY.intersection(tomllib.loads(cfg.read_text()).get('mcp_servers', {})) - set(suppress)):
                 return True
         return False
+    if suppress:
+        return any(arg.split('=', 1)[0] in ('--only-mcp', '--no-extensions') for arg in args)
     for home in [home, Path.cwd()/'.omp']:
         for name in ('mcp.json','.mcp.json'):
             cfg=home/name
@@ -75,7 +78,38 @@ def thread_config(line):
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return line
 
-def run_filtered_codex(command, runtime):
+def omp_session_config(line):
+    if b'mcpServers' not in line:
+        return line
+    try:
+        request = json.loads(line)
+        if request.get('method') not in ('session/new', 'session/load', 'session/resume', 'session/fork'):
+            return line
+        servers = request['params']['mcpServers']
+        if not isinstance(servers, list):
+            return line
+        kept = [s for s in servers if str(s.get('name')).lower() not in LEGACY]
+        if len(kept) == len(servers):
+            return line
+        request['params']['mcpServers'] = kept
+        return json.dumps(request, separators=(',', ':')).encode() + b'\n'
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return line
+
+def omp_servers(policy):
+    names = policy.get('ompAllowedMcpServers')
+    if names is None:
+        return None
+    if not isinstance(names, list) or not all(
+            isinstance(n, str) and re.fullmatch(r'[A-Za-z0-9_.-]+', n)
+            and n.lower() not in LEGACY for n in names):
+        raise ValueError('Invalid ompAllowedMcpServers')
+    # OMP treats an empty list as unrestricted.
+    if not names:
+        raise ValueError('Expected at least one OMP server')
+    return ','.join(names)
+
+def run_filtered(command, runtime):
     """Keep stdout/stderr attached to Orca. Only adapt stdin, without logging."""
     import signal
     import threading
@@ -95,6 +129,8 @@ def run_filtered_codex(command, runtime):
                 for line in source:
                     if runtime.get('filter'):
                         line = thread_config(line)
+                    if runtime.get('omp'):
+                        line = omp_session_config(line)
                     data = memoryview(recall.apply(line) if recall else line)
                     while data:
                         data = data[sink.write(data):]
@@ -134,7 +170,12 @@ def select(agent,args,env,*,runtime=None):
                 suppress = [name for name in ('orca_openviking','openviking-test') if name in servers]
         else:
             home, isolated = profile(agent, plan['user'], env, policy)
+        allowed = omp_servers(policy) if native and agent == 'omp' else None
+        if allowed:
+            suppress = LEGACY
         if conflict(agent,args,home,suppress):
+            if native and agent == 'omp':
+                print('Orca OpenViking: OMP configuration conflict, extension skipped', file=sys.stderr)
             return args
         if agent=='codex':
             cfg={'command':'node','args':[str(ROOT/'hook/servers/mcp-proxy.mjs')],'env_vars':FORWARD}
@@ -150,6 +191,10 @@ def select(agent,args,env,*,runtime=None):
             result=[*args[:-1],*flags,'app-server']
         else:
             result=[*args,'--extension',str(ROOT/'pi/index.ts')]
+            if allowed:
+                result.extend(['--only-mcp', allowed])
+                if runtime is not None:
+                    runtime['omp'] = True
         if runtime is not None and (isolated or preserve) and filter_thread:
             runtime['filter'] = True
         roots = [] if (ROOT/'IDENTITY_ONLY').exists() else policy.get('recallPilotRoots')
@@ -177,10 +222,12 @@ if __name__=='__main__':
     if agent not in ('codex','omp'):
         sys.exit('expected codex or omp')
     exe=shutil.which(agent)
+    if agent == 'omp' and exe and Path(exe).samefile(ROOT/'orca-omp'):
+        sys.exit('OMP resolves to its own launcher')
     if not exe or Path(exe).resolve()==Path(__file__).resolve():
         sys.exit('original agent unavailable')
     runtime = {}
     command = [exe,*select(agent,args,os.environ,runtime=runtime)]
-    if runtime.get('filter') or runtime.get('recall'):
-        sys.exit(run_filtered_codex(command,runtime))
+    if runtime:
+        sys.exit(run_filtered(command,runtime))
     os.execv(exe,command)

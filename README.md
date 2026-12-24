@@ -1,6 +1,7 @@
 # Orca × OpenViking 身份适配器
 
 [1.1.0 发布说明与升级注意事项](CHANGELOG.md)
+[依赖清单与部署边界](docs/dependencies.md) · [运维说明](docs/operations.md)
 
 新目录执行 `scripts/install --prefix <目录>` 默认安装 native 版。它以仓库内 `upstream/REVISION` 固定的插件为基线，保留其工具发现、会话同步和 Hook 行为。适配器负责选择会话、核对 Orca 身份、绑定对应服务地址与凭据。服务端决定实际工具清单和权限，插件本身未提供的服务端接口不会自动变成 MCP 工具。
 
@@ -24,6 +25,8 @@ make hooks
 安装 native 版时会在临时 HOME 中调用本机 Codex 核对上游 Hook 清单。安装不写入用户 Codex 配置，不改变 Orca 的启动命令。参数 `--native` 可显式指定原版能力。仅复现旧试点时使用 `--legacy-read-only`。
 
 ## 接入边界
+
+OMP 已配置旧桥接时，参见[OMP 独立部署与回滚](docs/operations.md#omp-独立部署与回滚)。原生版可用 `ompAllowedMcpServers` 限制目标进程加载的 MCP，并过滤 ACP 中重复的旧桥接。
 
 只有显式经过以下入口的进程才会执行本适配器。入口要求 PATH 中能找到原始程序。
 

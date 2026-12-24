@@ -19,6 +19,40 @@
 **回归范围**　make integration 会启动临时 Codex、OMP 与本地模拟服务。tests/native.py 验证配置保留、工具动态发现、模拟写入与撤销、自动召回及会话提交。模拟服务只验证协议和请求，不证明真实服务端允许任何特定写入或管理操作。下面的 P 系列记录描述旧版试点。
 
 
+## 只让指定 Worker 加载 OMP 插件
+
+保留 Orca 的 OMP Command 和全局 OMP 配置。在专用验收目录的 `.omp/extensions/openviking.ts` 放入下面两行，把路径换成当前用户安装的绝对路径。不要将本机绝对路径提交到项目仓库。
+
+```ts
+import setup from '/home/USER/.openviking/orca-adapter-omp/current/omp-worker.mjs'
+export default setup
+```
+
+从测试工程师或全栈工程师单聊派发 `orchestration worker-start --agent omp --worktree path:<验收目录> --spec '<任务>'`。目录必须已在 Orca 注册且允许 OMP 加载项目扩展。只在专用目录使用。加载时插件查询真实派发和父聊天，只有已绑定的直属 Worker 可启动。普通 OMP、父 Bot、其他 Bot 及非结构化会话跳过。删除该项目入口即可停止后续加载。
+
+这种方式不经过 Python 启动器，不能应用启动参数白名单或过滤 ACP 注入。宿主可能仍提供旧 MCP 工具。不能用旧工具数量或健康检查单独证明原生插件工作。核对对应身份下的 `hooks/pi`、`pi-` 服务端会话、首轮输入与回答。不要把 `mcp-store-` 主动写入当作自动采集。实际撤销可能早于末轮采集。
+
+若首次身份已绑定且送达仍为 pending，查询 Worker 和 dispatch 期间可能正好变为 dispatched。遇到两次快照状态不一致时，插件重新读取一次完整记录，仍需校验父聊天、派发 ID 和用户。已撤销的连接不能借重查恢复。
+
+### 真实 OMP Worker 验收记录
+
+2026-12-23，两个 Bot 各用独立新聊天派发指定目录的 OMP Worker。未改变 Orca Command。两边在身份复核修复后各注册 28 个原生工具，健康检查成功。带工具的会话分别采集 5 条和 19 条消息，空闲阈值 1800 秒。另有旧 MCP 主动写入的合成记录，不能据此确认原生自动提取。
+
+正式项目入口复测中，两名 Worker 收到相同的合成问题，输入不含预存答案。QA 的 recallBlock 含目标，回答正确。全栈侧 recallBlock 不含目标，回答未知。两份 OMP 转录中仅有 Orca 的 worker_done 汇报，没有主动检索。该对照仅验证此条私有事实的可见性。
+
+单轮任务可能在首个工具调用中用 bash 执行 `orchestration send --type worker_done`，随后派发撤销。原生补丁在这条调用前通过现有采集流程同步可见分支。仍执行原有权限检查。此时 OMP 可能只提供用户消息，不能保证包含本轮助手答复。派发结束后不会补写。其他汇报方式不保证触发提前同步。复测两名 Worker 都由 0 条变为 1 条，空闲阈值均为 1800 秒。检查时提交数为 0，未据此判定长期提取或 Worker 到 Bot 的反向召回通过。
+
+## OMP 独立部署与回滚
+
+本机 Orca 使用 `omp acp`，随后可传多组 `--plugin-dir` 和一个 `--model`。入口追加 Pi 扩展，保留原参数顺序。不要用入口覆盖 PATH 中的 omp。
+
+1. 用 `prefix="$HOME/.openviking/orca-adapter-omp"` 指定独立目录，首次运行 `scripts/install --native --prefix "$prefix"`。独立安装有自己的 policy.json，停用会话时需同步维护两个安装的 disabledSessions。
+2. 保持 `isolatedAgentHomes=false`，沿用 Orca 传入的 PI_CODING_AGENT_DIR 或 OMP 默认目录。登录、扩展、模型及本地历史继续由原账号管理。两个 Bot 若使用同一账号，仍共享本地目录。OpenViking 按各自身份绑定。切换账号或目录后无法保证原 ACP 会话可恢复。
+3. 核对 bots、allowedRootSessions、disabledSessions 和 enabled。启用 allMappedBotChats 后会动态匹配两个 Bot 的未关闭单聊、群聊成员及直属 Worker。仍须保留非空的 allowedRootSessions。旧聊天恢复后可能采集历史。
+4. 对支持 `--only-mcp` 的 OMP，可将 `ompAllowedMcpServers` 设为非空服务名数组。本机使用 `["context7"]`。这会限制目标进程从全局及项目配置加载的 MCP，其他需要保留的服务也要列入。Pi 扩展自行发现 OpenViking 工具，不需要将它列入。不要覆盖已有更严格的限制。ACP 新建、加载、恢复及分叉请求另行移除名为 orca_openviking、openviking-test、openviking-memory 的服务。不同名称的桥接和其他扩展需另行检查。默认 null 保留冲突透传行为。
+5. 运行 `scripts/doctor --prefix "$prefix"`。离线检查不会切换路由。获准启用真实采集后，在 Orca 的 OMP Command 填入 `$prefix/current/orca-omp` 展开后的绝对路径。不要附加 acp。只对新启动的进程生效。验收时分别检查工具发现、检索、采集、提交、跨会话召回和撤销。
+6. 回滚时先恢复 OMP Command 原值（本机原为空），再结束受影响的测试进程。若只做了独立安装，可用 `scripts/uninstall --prefix "$prefix"` 归档目录。升级后的版本回退使用 `scripts/rollback --prefix "$prefix"`，策略另行恢复。上述操作不撤销已写入的记忆。
+
 ## 策略
 
 安装后编辑前缀下的 policy.json。enabled 默认为 false。将目标 Bot 主会话 UUID 写入 allowedRootSessions，再设为 true。默认只有这些主会话及其直接派发的 Worker 可接入。缺少白名单或列表为空时不接入。P9 升级会保留旧策略，需手动补充此字段。将不参与的会话 UUID 写入 disabledSessions。只支持全栈工程师和测试工程师，分别映射到 orca 下的 fullstack-bot 和 qa-bot。Worker 必须匹配派发关系。只有旧只读版保留等待送达确认的限制。撤销后重新检查工具列表，重启目标进程可清除宿主缓存。

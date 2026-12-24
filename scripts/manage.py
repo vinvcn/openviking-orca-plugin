@@ -23,6 +23,7 @@ def build(dest,native=False):
             continue
         shutil.copy2(path,dest/'hook/lib')
     launchers = ['orca-codex','orca-omp','overlay-wrapper.py','plan.mjs','start.mjs']
+    if native: launchers.append('omp-worker.mjs')
     if not native:
         launchers.extend(['legacy_recall.py','recall.mjs'])
     for name in launchers:
@@ -32,7 +33,7 @@ def build(dest,native=False):
     require(hashlib.sha256(sdk).hexdigest()==(SRC/'vendor/sdk.sha256').read_text().strip(),'Invalid SDK checksum')
     (dest/'pi/sdk.mjs').write_bytes(gzip.decompress(sdk))
     legacy=[] if native else ['recall.mjs','hook/lib/pilot.mjs','hook/lib/legacy-config.mjs']
-    for f in [*legacy,'start.mjs','hook/lib/binding.mjs','hook/lib/backend.mjs','hook/lib/mcp-proxy-core.mjs','pi/lib/mcp-bridge.mjs']:
+    for f in [*legacy, *(['omp-worker.mjs'] if native else []),'start.mjs','hook/lib/binding.mjs','hook/lib/backend.mjs','hook/lib/mcp-proxy-core.mjs','pi/lib/mcp-bridge.mjs']:
         subprocess.run(['node','--check',str(dest/f)],check=True)
     if native:
         from native_hooks import prepare
@@ -83,6 +84,13 @@ def manage(action,prefix,native=None):
         cfg=json.loads((prefix/'policy.json').read_text())
         require(type(cfg.get('enabled'))==bool and isinstance(cfg.get('disabledSessions'),list) and cfg.get('bots')==json.loads((SRC/'config/policy.json').read_text())['bots'],'Invalid policy')
         require(type(cfg.get('isolatedAgentHomes',False))==bool,'Invalid isolatedAgentHomes')
+        if cfg.get('ompAllowedMcpServers') is not None:
+            import runpy
+            require((current/'IDENTITY_ONLY').is_file(), 'OMP filtering requires native mode')
+            try:
+                runpy.run_path(str(SRC/'launcher/overlay-wrapper.py'))['omp_servers'](cfg)
+            except ValueError as exc:
+                raise SystemExit(str(exc))
         filtering=cfg.get('filterQaThreadMcp',False)
         require(type(filtering)==bool and (not filtering or cfg.get('isolatedAgentHomes')), 'Invalid filterQaThreadMcp')
         native_filter=cfg.get('filterCodexThreadMcp',False)

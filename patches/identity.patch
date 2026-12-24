@@ -135,6 +135,24 @@
    // --- Load config ---
    const cwd = process.cwd();
    const config = loadConfig(cwd);
+@@ -401,6 +403,17 @@
+     return decision;
+   });
+   if (seal) pi.on("tool_call", async (event, _ctx) => seal.onToolCall(event));
++  // Orca can revoke the dispatch before turn_end. Flush only the branch
++  // already visible to Pi, with the normal capture cursor and identity checks.
++  if (process.env.OV_ORCA_DISPATCH) pi.on("tool_call", async (event: any, ctx) => {
++    const command = event.input?.command ?? event.args?.command;
++    if (!started || bypassed || closed || !isCaptureEnabled(config) ||
++        event.toolName !== "bash" || typeof command !== "string" ||
++        !/\borchestration\s+send\b/.test(command) ||
++        !/--type(?:=|\s+)["']?worker_done\b/.test(command)) return;
++    try { await capture(branchOf(ctx), ctx); }
++    catch (error) { logger.logError("worker_done", error); }
++  });
+
+   // --- tool_result ---
+   // Sealing first, so the notice below is added to the sealed result and is
 --- a/pi-coding-agent-extension/lib/mcp-bridge.mjs
 +++ b/pi-coding-agent-extension/lib/mcp-bridge.mjs
 @@ -1,5 +1,6 @@

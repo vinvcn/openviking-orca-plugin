@@ -6,10 +6,15 @@ let revoked=false;
 export async function access(){
  if(revoked) return 'off';
  try{
-  const r=await inspect();
+  let r=await inspect();
+  // The first ACP turn can span pending -> dispatched. Never grant on
+  // mismatched snapshots. Re-read both sides once, then check every pin.
+  if(r.reason==='changed' && process.env.OV_ORCA_DISPATCH){
+    if(!bound) return 'off';
+    if(bound.delivery==='pending') r=await inspect();
+  }
+  if(revoked) return 'off';
   last = r;
-  // A transition between worker-list and dispatch-show denies only this request.
-  if(r.reason==='changed' && !bound && process.env.OV_ORCA_DISPATCH) return 'off';
   const user=r.user??r.candidateUser;
   const expected=process.env.OV_ORCA_DISPATCH||'';
   const isWorker=expected!=='' && r.dispatch===expected;
