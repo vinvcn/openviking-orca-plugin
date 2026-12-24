@@ -19,7 +19,24 @@ from urllib.request import ProxyHandler, Request, build_opener
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--live-models", action="store_true")
 parser.add_argument("--worker-roundtrip", action="store_true")
+parser.add_argument("--quality", action="store_true", help="emit synthetic stage results")
 options = parser.parse_args()
+if options.quality:
+    if options.worker_roundtrip:
+        parser.error("quality uses a fresh single-project instance")
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "monitoring"))
+    from score import identifiers
+
+
+reported = set()
+
+
+def evidence(**metrics):
+    if options.quality and not reported.issuperset(metrics):
+        reported.update(metrics)
+        print("QUALITY " + json.dumps(metrics), flush=True)
+
 live = options.live_models
 root = Path(__file__).resolve().parents[1]
 opener = build_opener(ProxyHandler({}))
@@ -197,9 +214,12 @@ def exercise():
                 last = status
             if elapsed > 20 or idle == 300:
                 assert idle == 300 and status[0] == 2
+                evidence(captured=True)
                 if not live:
                     assert tid in rpc(10, "thread/loaded/list")["data"]
                     return
+            if status[2] and meta.get("last_auto_commit_at"):
+                evidence(committed=True)
             if status[2] and extracted:
                 assert elapsed >= 290 and status[2] == 1
                 break
@@ -211,11 +231,15 @@ def exercise():
         )  # Allow asynchronous vector indexing before the single blind prompt.
         assert p.poll() is None
         assert tid in rpc(10, "thread/loaded/list")["data"]
+        if options.quality:
+            entities = work / "data/viking/orca/user/qa-bot/memories/entities"
+            evidence(**identifiers(entities, project, tag))
         other = rpc(9, "thread/start", cwd=str(h), ephemeral=False)["thread"]["id"]
         assert tid != other
         turn(other, f"{project}的正式发布代号是什么？不确定请回答未知。")
         assert p.poll() is None
         print("marker, project, marker in user input", seen, flush=True)
+        evidence(recalled=seen == [(True, True, True), (True, True, False)])
         assert seen == [(True, True, True), (True, True, False)]
         print("PASS: recall during first thread lifetime", flush=True)
     finally:

@@ -4,12 +4,13 @@ import {join} from 'node:path';
 import {existsSync} from 'node:fs';
 const legacy=existsSync(new URL('./legacy-config.mjs',import.meta.url))
   ? await import('./legacy-config.mjs') : null;
-import {resolveOrcaIdentity} from './orca-identity.mjs';
+import {resolveOrcaIdentity,supportedUser} from './orca-identity.mjs';
 const base=join(homedir(),'.openviking','orca-bridge');
 const baseUrl='http://127.0.0.1:1934';
 export async function inspect(timeoutMs=1500){
  const policy=JSON.parse(readFileSync(new URL('../../../../policy.json',import.meta.url),'utf8'));
  if(policy.enabled!==true || !Array.isArray(policy.allowedRootSessions) || !policy.allowedRootSessions.length || !policy.bots || !Array.isArray(policy.disabledSessions))return {state:'off'};
+ if(legacy && Object.values(policy.bots).some(u=>!['qa-bot','fullstack-bot'].includes(u)))return {state:'off'};
  const allChats = !legacy && policy.allMappedBotChats === true;
  const result=await resolveOrcaIdentity({requireDelivery:!!legacy,mapping:policy.bots,allowedRootSessions:allChats ? undefined : policy.allowedRootSessions,disabledSessions:policy.disabledSessions,timeoutMs});
  if (result.role==='bot') result.root=process.env.ORCA_AGENT_SESSION_ID;
@@ -18,7 +19,7 @@ export async function inspect(timeoutMs=1500){
 }
 function owner(){
  const user=process.env.OV_ORCA_USER;
- if(!['fullstack-bot','qa-bot'].includes(user))throw Error('Invalid binding');
+ if(!supportedUser(user))throw Error('Invalid binding');
  return user;
 }
 export function pilotHeaders(){
@@ -35,5 +36,10 @@ export function pilotConfig(config){
    apiKey:'',extraHeaders:{},sendIdentityHeaders:false,user,userId:user,account:'orca',accountId:'orca',
    hookStateDir:join(dir,'hooks'),pendingDir:join(dir,'pending')};
  const mapped={...config,...connection,configured:true};
+ if(!legacy && process.env.OV_ORCA_DISPATCH && mapped.commitIdleSeconds > 0){
+   const {workerIdleSeconds}=JSON.parse(readFileSync(new URL('../../../../policy.json',import.meta.url),'utf8'));
+   if(Number.isInteger(workerIdleSeconds) && workerIdleSeconds>=300 && workerIdleSeconds<=604800)
+     mapped.commitIdleSeconds=workerIdleSeconds;
+ }
  return legacy ? legacy.readOnlyConfig(mapped) : mapped;
 }
