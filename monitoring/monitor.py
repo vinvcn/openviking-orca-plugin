@@ -11,7 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta
+from contextlib import closing
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from dashboard import page
@@ -22,8 +23,16 @@ STATE = BASE / "orca-monitoring"
 ROOT = Path(__file__).resolve().parents[1]
 BOTS = ("qa-bot", "fullstack-bot", "code-bot", "ops-bot")
 HOSTS = {"cx": "Codex", "pi": "OMP"}
-STAGES = ("captured", "committed", "exact", "recalled")
-SCENARIO = "codex-project-v1"
+STAGES = ("captured", "committed", "exact", "recalled", "answered")
+SCENARIO = "cross-v2"
+CASES = ("release", "decision", "preference", "correction")
+
+
+def plan(index):
+    return {
+        "source": ("Codex", "OMP")[index % 2],
+        "case": CASES[(index // 2) % len(CASES)],
+    }
 
 
 def inventory(root, now):
@@ -123,8 +132,17 @@ def parse(lines, success):
         if line.startswith("QUALITY "):
             for key, val in json.loads(line[8:]).items():
                 if (
-                    key in (*STAGES, "tag_found", "project_found", "conflict")
+                    key
+                    in (*STAGES, "literal", "tag_found", "project_found", "conflict")
                     and type(val) is bool
+                ):
+                    result[key] = val
+                if key == "judge" and val in (
+                    "PASS",
+                    "FAIL",
+                    "UNSURE",
+                    "ERROR",
+                    "MISSING",
                 ):
                     result[key] = val
                 if key in ("correct", "produced") and type(val) is int and val >= 0:
@@ -138,41 +156,92 @@ def parse(lines, success):
     return result
 
 
-def invoke(args, timeout):
-    proc = subprocess.Popen(
-        [sys.executable, *args],
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        text=True,
-    )
-    try:
-        out = proc.communicate(timeout=timeout)[0]
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out = proc.communicate()[0]
-    return out.splitlines(), proc.returncode == 0
+def invoke(args, timeout, sample=None):
+    with tempfile.TemporaryDirectory(prefix="ov-eval-") as tmp:
+        env = dict(os.environ, TMPDIR=tmp)
+        env.pop("OV_SAMPLE_PATH", None)
+        if sample:
+            env["OV_SAMPLE_PATH"] = str(sample)
+        proc = subprocess.Popen(
+            [sys.executable, *args],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            text=True,
+        )
+        try:
+            out = proc.communicate(timeout=timeout)[0]
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out = proc.communicate()[0]
+        return out.splitlines(), proc.returncode == 0
 
 
 def evaluate(db, day):
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        index = db.execute(
+            "SELECT count(*) FROM runs WHERE scenario=?", (SCENARIO,)
+        ).fetchone()[0]
+        spec = plan(index)
         inserted = db.execute(
             "INSERT OR IGNORE INTO runs VALUES(?,?,?)",
-            (day, SCENARIO, json.dumps({"status": "运行中", "start": time.time()})),
+            (
+                day,
+                SCENARIO,
+                json.dumps({**spec, "status": "运行中", "start": time.time()}),
+            ),
         )
     if not inserted.rowcount:
         print("已登记今日验收，不重复调用模型")
-        return
+        return False
     result = {"status": "执行异常"}
     try:
+        samples = STATE / "samples"
+        samples.mkdir(mode=0o700, exist_ok=True)
+        for path in samples.glob("????-??-??.json"):
+            if path.stat().st_mtime < time.time() - 90 * 86400:
+                path.unlink()
         result = parse(
-            *invoke(["tests/idle-instance.py", "--quality", "--live-models"], 850)
+            *invoke(
+                [
+                    "tests/idle-instance.py",
+                    "--quality",
+                    "--live-models",
+                    "--source",
+                    spec["source"],
+                    "--case",
+                    spec["case"],
+                ],
+                850,
+                samples / (day + ".json"),
+            )
         )
         result["omp_mock"] = invoke(["tests/native.py", "--omp-done"], 400)[1]
     finally:
         with db:
-            db.execute("UPDATE runs SET data=? WHERE day=?", (json.dumps(result), day))
+            db.execute(
+                "UPDATE runs SET data=? WHERE day=?",
+                (json.dumps({**spec, **result}), day),
+            )
+    return True
+
+
+def completed(db, now):
+    rows = []
+    for day, raw in db.execute(
+        "SELECT day,data FROM runs WHERE scenario=? ORDER BY day", (SCENARIO,)
+    ):
+        r = json.loads(raw)
+        if r["status"] == "运行中" and now - r["start"] > 1400:
+            r["status"] = "中断"
+        rows.append((day, r))
+    return rows
 
 
 def rate(k, n):
@@ -217,30 +286,29 @@ def render(db, now):
         "",
         "## 近 30 个自然日 · 隔离合成验收",
         "",
-        "每轮一个随机项目和发布编号。真实提取模型，模拟 Codex 回复。仅检验实体编号及新线程上下文。",
-        "OMP 单列模拟末轮回归。真实业务准确率、跨身份泄漏和最终回答未测。",
+        "每天一轮，Codex 与 OMP 轮换写入，另一端从新会话读取。规则和语义评审均通过才计入提取成功。",
+        "合成样本只衡量指定场景。盲答使用独立推理请求。OMP 模拟末轮单列。",
         "",
     ]
+    all_runs = completed(db, now)
     runs = [
-        (d, json.loads(raw))
-        for d, raw in db.execute(
-            "SELECT day,data FROM runs WHERE scenario=? AND day>=? ORDER BY day DESC",
-            (SCENARIO, str(today - timedelta(days=29))),
-        )
+        (day, r)
+        for day, r in reversed(all_runs)
+        if day >= str(today - timedelta(days=29))
     ]
-    for day, r in runs:
-        if r["status"] == "运行中" and now - r["start"] > 1400:
-            r["status"] = "中断"
     done = [r for _, r in runs if r["status"] != "运行中"]
     if runs and runs[0][1]["status"] not in ("运行中", "通过"):
         alerts.append("最近验收未通过，请检查阶段明细")
     if runs and runs[0][1].get("omp_mock") is False:
         alerts.append("OMP 模拟回归失败")
-    if not runs or runs[0][0] < str(today - timedelta(days=1)):
+    latest = db.execute("SELECT max(day) FROM runs").fetchone()[0]
+    if not runs and latest == str(today):
+        lines.append("今日已按旧版本登记，新评分从下一轮开始。")
+    if not latest or latest < str(today - timedelta(days=1)):
         alerts.append("近期无合成验收")
     for key, label in zip(
         (*STAGES, "passed"),
-        ("采集", "自动提交", "实体编号完整匹配", "自动召回", "全链路"),
+        ("采集", "自动提交", "提取完整率", "编号注入", "盲答正确", "全链路"),
     ):
         lines.append(
             "- " + label + " " + rate(sum(bool(r.get(key)) for r in done), len(done))
@@ -254,16 +322,20 @@ def render(db, now):
     )
     lines += [
         "",
-        "滚动窗口仅看趋势。固定每 90 轮独立评估实体编号完整匹配率，单侧置信水平 95%。",
+        "固定每 90 轮评估合成提取成功率，单侧置信水平 95%。样本须独立且配置稳定。",
     ]
-    historic = [
-        json.loads(raw)
-        for (raw,) in db.execute(
-            "SELECT data FROM runs WHERE scenario=? ORDER BY day", (SCENARIO,)
+    historic = [r for _, r in all_runs if r["status"] != "运行中"]
+    old = db.execute(
+        "SELECT count(*) FROM runs WHERE scenario<>?", (SCENARIO,)
+    ).fetchone()[0]
+    lines.append(f"历史版本另存 {old} 轮，不并入本期。")
+    for source in ("Codex", "OMP"):
+        group = [r for r in done if r["source"] == source]
+        lines.append(
+            source
+            + " 写入后跨端通过 "
+            + rate(sum(bool(r.get("passed")) for r in group), len(group))
         )
-    ]
-    if historic and historic[-1]["status"] == "运行中":
-        historic.pop()
     lines.append(f"当前批次 {len(historic) % 90}/90")
     if len(historic) >= 90:
         end = len(historic) // 90 * 90
@@ -271,26 +343,41 @@ def render(db, now):
         lines.append(
             "上个完整批次 "
             + rate(k, 90)
-            + ("，支持达到 95%" if certified(k, 90) else "，尚不能证明达到 95%")
+            + ("，合成提取支持达到 95%" if certified(k, 90) else "，尚不能证明达到 95%")
         )
     lines += [
         "",
-        "|日期|结果或首个未通过阶段|项目原文|编号原文|冲突编号|OMP 模拟末轮|",
-        "|---|---|---|---|---|---|",
+        "|日期|写入端|场景|结果|规则|评审|注入|盲答|OMP 模拟|人工复核|",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for d, r in runs:
-        flags = [
-            {True: "有", False: "无"}.get(r.get(field), "未记录")
-            for field in ("project_found", "tag_found", "conflict")
-        ]
         status = {
-            "exact": "实体未精确匹配",
-            "committed": "自动提交未确认",
+            "exact": "提取未通过",
             "captured": "采集未确认",
+            "committed": "提交未确认",
             "recalled": "召回未确认",
+            "answered": "盲答未通过",
         }.get(r["status"], r["status"])
-        omp = {True: "通过", False: "失败"}.get(r.get("omp_mock"), "未测")
-        lines.append("|" + "|".join([d, status, *flags, omp]) + "|")
+        flags = [
+            {True: "通过", False: "失败"}.get(r.get(k), "未测")
+            for k in ("literal", "recalled", "answered", "omp_mock")
+        ]
+        lines.append(
+            "|"
+            + "|".join(
+                [
+                    d,
+                    r["source"],
+                    r["case"],
+                    status,
+                    flags[0],
+                    r.get("judge", "未测"),
+                    *flags[1:],
+                    r.get("manual", "未复核"),
+                ]
+            )
+            + "|"
+        )
     lines[3:3] = ["", "**提醒**　" + (" / ".join(alerts) or "暂无运行异常")]
     return "\n".join(lines) + "\n", alerts
 
@@ -298,9 +385,16 @@ def render(db, now):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("scan", "evaluate", "report"))
-    action = parser.parse_args().command
-    db = connect()
+    parser.add_argument("command", choices=("scan", "evaluate", "report", "audit"))
+    parser.add_argument("--day", type=date.fromisoformat)
+    parser.add_argument("--verdict", choices=["PASS", "FAIL", "UNSURE"])
+    args = parser.parse_args()
+    with closing(connect()) as db:
+        run(args, db, parser)
+
+
+def run(args, db, parser):
+    action = args.command
     now = int(time.time())
     if action == "scan":
         try:
@@ -312,8 +406,20 @@ def main():
                 "INSERT OR REPLACE INTO snapshots VALUES(?,?)", (now, json.dumps(data))
             )
             db.execute("DELETE FROM snapshots WHERE ts<?", (now - 86400 * 90,))
-    if action == "evaluate":
-        evaluate(db, str(datetime.fromtimestamp(now).date()))
+    if action == "evaluate" and not evaluate(
+        db, str(datetime.fromtimestamp(now).date())
+    ):
+        return
+    if action == "audit":
+        if not args.day or not args.verdict:
+            parser.error("audit requires --day YYYY-MM-DD --verdict PASS|FAIL|UNSURE")
+        with db:
+            updated = db.execute(
+                "UPDATE runs SET data=json_set(data,'$.manual',?) WHERE day=? AND scenario=? AND json_extract(data,'$.status')!='运行中'",
+                (args.verdict, str(args.day), SCENARIO),
+            )
+            if not updated.rowcount:
+                parser.error("No completed sample")
     with (STATE / ".report.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         report, alerts = render(db, time.time())

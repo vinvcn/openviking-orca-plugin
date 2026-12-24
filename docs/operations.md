@@ -82,9 +82,9 @@ OMP 可能在 `message_end` 之前发起完成汇报。新版监听 `message_upd
 
 ## 策略
 
-安装后编辑前缀下的 policy.json。enabled 默认为 false。将目标 Bot 主会话 UUID 写入 allowedRootSessions，再设为 true。默认只有这些主会话及其直接派发的 Worker 可接入。缺少白名单或列表为空时不接入。P9 升级会保留旧策略，需手动补充此字段。将不参与的会话 UUID 写入 disabledSessions。只支持全栈工程师和测试工程师，分别映射到 orca 下的 fullstack-bot 和 qa-bot。Worker 必须匹配派发关系。只有旧只读版保留等待送达确认的限制。撤销后重新检查工具列表，重启目标进程可清除宿主缓存。
+安装后编辑前缀下的 policy.json。enabled 默认为 false。将目标 Bot 主会话 UUID 写入 allowedRootSessions，再设为 true。默认只有这些主会话及其直接派发的 Worker 可接入。缺少白名单或列表为空时不接入。P9 升级会保留旧策略，需手动补充此字段。将不参与的会话 UUID 写入 disabledSessions。原生版支持全栈工程师、测试工程师、代码 Bot 和运维 Bot，分别映射到 orca 下的 fullstack-bot、qa-bot、code-bot 和 ops-bot。旧只读版只支持前两个身份。Worker 必须匹配派发关系。只有旧只读版保留等待送达确认的限制。撤销后重新检查工具列表，重启目标进程可清除宿主缓存。
 
-正式后端固定为 http://127.0.0.1:1934/mcp 。凭据由运行时读取 ~/.openviking/orca-bridge/credentials/ 下对应的 fullstack-bot.key 或 qa-bot.key，要求当前用户拥有且组和其他用户无权限。安装不创建凭据。原生版自动采集和召回默认开启，旧只读版默认关闭。doctor 只做离线检查，不验证服务、凭据或真实派发。
+正式后端固定为 http://127.0.0.1:1934/mcp 。凭据由运行时读取 ~/.openviking/orca-bridge/credentials/ 下对应的 fullstack-bot.key、qa-bot.key、code-bot.key 或 ops-bot.key，要求当前用户拥有且组和其他用户无权限。安装不创建凭据。原生版自动采集和召回默认开启，旧只读版默认关闭。doctor 只做离线检查，不验证服务、凭据或真实派发。
 
 ### 1.1.0 动态聊天范围
 
