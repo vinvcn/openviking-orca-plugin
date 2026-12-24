@@ -5,6 +5,7 @@ test:
 	python3 tests/passthrough.py
 	python3 tests/worker-trial.py
 	python3 tests/recall.py
+	python3 tests/monitoring.py
 
 integration:
 	python3 tests/native.py

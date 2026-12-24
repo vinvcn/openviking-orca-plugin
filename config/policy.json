@@ -2,6 +2,7 @@
   "allMappedBotChats": false,
   "allowedRootSessions": [],
   "isolatedAgentHomes": false,
+  "workerIdleSeconds": 300,
   "ompAllowedMcpServers": null,
   "sharedCodexHome": false,
   "filterCodexThreadMcp": false,

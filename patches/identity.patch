@@ -125,29 +125,34 @@
      readConfig: (env) => readProxyConfig(env, host?.id || "agent-hook", host?.config),
 --- a/pi-coding-agent-extension/index.ts
 +++ b/pi-coding-agent-extension/index.ts
-@@ -45,7 +45,9 @@
+@@ -39,13 +39,18 @@
+ const host = {
+   ...piHost,
+   decode(input: any) {
+-    const decoded = piHost.decode(input);
++    const decoded = piHost.decode(input.payload?.branch
++      ? { ...input, payload: { ...input.payload, branch: completionBranch(input.payload.branch) } }
++      : input);
+     if (input.payload?.probe) input.payload.probe.turns = decoded.turns;
+     return decoded;
    },
  };
 
 +import {access} from "./shared/binding.mjs";
++import {completionBranch, watchCompletion} from "./shared/omp-completion.mjs";
  export default async function (pi: ExtensionAPI) {
 +  if (await access() === "off") return;
    // --- Load config ---
    const cwd = process.cwd();
    const config = loadConfig(cwd);
-@@ -401,6 +403,17 @@
+@@ -401,6 +406,12 @@
      return decision;
    });
    if (seal) pi.on("tool_call", async (event, _ctx) => seal.onToolCall(event));
-+  // Orca can revoke the dispatch before turn_end. Flush only the branch
-+  // already visible to Pi, with the normal capture cursor and identity checks.
-+  if (process.env.OV_ORCA_DISPATCH) pi.on("tool_call", async (event: any, ctx) => {
-+    const command = event.input?.command ?? event.args?.command;
-+    if (!started || bypassed || closed || !isCaptureEnabled(config) ||
-+        event.toolName !== "bash" || typeof command !== "string" ||
-+        !/\borchestration\s+send\b/.test(command) ||
-+        !/--type(?:=|\s+)["']?worker_done\b/.test(command)) return;
-+    try { await capture(branchOf(ctx), ctx); }
++
++  watchCompletion(pi, async (branch: any[], ctx: any) => {
++    if (!started || bypassed || closed || !isCaptureEnabled(config)) return;
++    try { await capture(branch, ctx); }
 +    catch (error) { logger.logError("worker_done", error); }
 +  });
 

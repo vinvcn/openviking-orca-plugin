@@ -1,8 +1,14 @@
-"""Native routing for both supported Bots and their direct Workers."""
+"""Native routing for all supported Bots and their direct Workers."""
 
 exec(open("overlay-worker.py").read().split("for host in sys.argv")[0])
 policy = root.parents[1] / "policy.json"
 original = policy.read_text()
+extra = {"代码 Bot": "code-bot", "运维 Bot": "ops-bot"}
+parents = {
+    dev: "fullstack-bot",
+    qa: "qa-bot",
+    **{str(uuid.uuid4()): u for u in extra.values()},
+}
 try:
     policy.write_text(
         json.dumps(
@@ -10,13 +16,19 @@ try:
                 json.loads(original),
                 isolatedAgentHomes=True,
                 filterCodexThreadMcp=True,
-                preserveCodexHistorySessions=[qa, dev],
+                preserveCodexHistorySessions=list(parents),
+                bots={**json.loads(original)["bots"], **extra},
             )
         )
     )
-    for parent, user in [(dev, "fullstack-bot"), (qa, "qa-bot")]:
+    for parent, user in parents.items():
         for child in (False, True):
             f = fixture("pending" if child else "dispatched")
+            f["mapping"].update(extra)
+            for name, owner in extra.items():
+                f["chats"][name] = [
+                    dict(id=k, closed=False) for k, v in parents.items() if v == owner
+                ]
             f["dispatch"]["creator_orca_session_id"] = parent
             h, env = config(user + str(child), worker if child else parent, f)
             if child:

@@ -37,7 +37,7 @@ Orca Runtime 经配置的入口启动 Agent。适配器调用 Orca CLI 查询身
 ## 当前环境绑定
 
 - [身份后端](../identity/backend.mjs)固定连接 `http://127.0.0.1:1934` 和 `/mcp`，账户为 `orca`。异机或容器部署时要核对回环地址。不能只改 ovcli.conf 切换后端。
-- 安装前缀下的 `policy.json` 控制启用范围。当前映射为全栈工程师 → `fullstack-bot`、测试工程师 → `qa-bot`。新增 Bot 需同步调整[身份解析](../identity/orca-identity.mjs)、[启动器](../launcher/overlay-wrapper.py)、身份后端、默认策略与测试。仅改部署策略不足以接入。
+- 安装前缀下的 `policy.json` 控制启用范围。默认映射为全栈工程师 → `fullstack-bot`、测试工程师 → `qa-bot`。原生版另支持代码 Bot → `code-bot`、运维 Bot → `ops-bot`，需在策略中显式选择。新增 Bot 需同步调整[身份解析](../identity/orca-identity.mjs)、[启动器](../launcher/overlay-wrapper.py)、身份后端、默认策略与测试。仅改部署策略不足以接入。
 - 用户密钥从 `~/.openviking/orca-bridge/credentials/<用户>.key` 读取。文件须归运行用户所有，组和其他用户无权限，建议 0600。此目录名沿用旧版，原生路径不要求启动旧 Bridge 进程。
 - Hook 状态和待处理数据保存在 `~/.openviking/orca-plugin/<用户>/`。共享隔离模式使用 `~/.openviking/orca-codex`，需提前准备目录和登录。历史兼容名单只选择目录，不迁移对话。
 - 身份解析依赖 Orca 提供的结构化会话信息。CLI 查询失败时，Agent 可能仍能启动，但无法获得适配器绑定的记忆能力。

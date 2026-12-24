@@ -22,6 +22,11 @@ with tempfile.TemporaryDirectory() as tmp:
       import assert from 'node:assert/strict';
       import {pilotConfig} from './hook/lib/backend.mjs';
       process.env.OV_ORCA_USER='qa-bot';
+      delete process.env.OV_ORCA_DISPATCH;
+      assert.equal(pilotConfig({commitIdleSeconds:1800}).commitIdleSeconds,1800);
+      process.env.OV_ORCA_DISPATCH='fixture';
+      assert.equal(pilotConfig({commitIdleSeconds:1800}).commitIdleSeconds,300);
+      assert.equal(pilotConfig({commitIdleSeconds:0}).commitIdleSeconds,0);
       for(const enabled of [false,true]){
         const options={enabled,autoCapture:enabled,autoRecall:enabled,
           mcpEnabled:enabled,autoCommitOnCompact:enabled,sessionHistoryPointer:enabled,
@@ -49,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copyfile(root / "tests/mock-backend.mjs", release / "hook/lib/backend.mjs")
     modes = [
         flag
-        for flag in ("--end-only", "--worker-end", "--worker-pending")
+        for flag in ("--end-only", "--worker-end", "--worker-pending", "--omp-done")
         if flag in sys.argv
     ]
     if not modes:
@@ -68,7 +73,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if not modes:
         shutil.copyfile(root / "tests/native-filter.py", release / "native-filter.py")
         subprocess.run(
-            [sys.executable, "native-filter.py"], cwd=release, check=True, timeout=70
+            [sys.executable, "native-filter.py"], cwd=release, check=True, timeout=110
         )
     backend = release / "hook/lib/backend.mjs"
     backend.write_text(
@@ -76,12 +81,22 @@ with tempfile.TemporaryDirectory() as tmp:
         .replace("autoRecall:false", "autoRecall:true")
         .replace("autoCapture:false", "autoCapture:true")
     )
-    modes = modes or ["--end-only", "--worker-end", "--worker-pending", "omp"]
+    modes = modes or [
+        "--end-only",
+        "--worker-end",
+        "--worker-pending",
+        "omp",
+        "--omp-done",
+    ]
     for mode in modes:
-        subprocess.run(
-            [sys.executable, "hooks.py", "--recall", "--capture", "codex", mode],
-            cwd=release,
-            check=True,
-            timeout=110,
-        )
+        runs = [["codex", mode]]
+        if mode == "--omp-done":
+            runs = [["omp", mode], ["omp", mode, "--code"], ["omp", mode, "--ops"]]
+        for hosts in runs:
+            subprocess.run(
+                [sys.executable, "hooks.py", "--recall", "--capture", *hosts],
+                cwd=release,
+                check=True,
+                timeout=110,
+            )
     assert not (release / "schemas").exists()

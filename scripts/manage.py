@@ -82,8 +82,15 @@ def manage(action,prefix,native=None):
     elif action=='doctor':
         require(current,'Not installed')
         cfg=json.loads((prefix/'policy.json').read_text())
-        require(type(cfg.get('enabled'))==bool and isinstance(cfg.get('disabledSessions'),list) and cfg.get('bots')==json.loads((SRC/'config/policy.json').read_text())['bots'],'Invalid policy')
+        allowed=json.loads((SRC/'config/policy.json').read_text())['bots']
+        if (current/'omp-worker.mjs').is_file() and (current/'IDENTITY_ONLY').is_file():
+            allowed.update({'代码 Bot':'code-bot','运维 Bot':'ops-bot'})
+        bots=cfg.get('bots')
+        require(type(cfg.get('enabled'))==bool and isinstance(cfg.get('disabledSessions'),list)
+                and isinstance(bots,dict) and bots and all(k in allowed and allowed[k]==v for k,v in bots.items()),'Invalid policy')
         require(type(cfg.get('isolatedAgentHomes',False))==bool,'Invalid isolatedAgentHomes')
+        idle=cfg.get('workerIdleSeconds')
+        require(idle is None or (type(idle) is int and 300 <= idle <= 604800),'Invalid workerIdleSeconds')
         if cfg.get('ompAllowedMcpServers') is not None:
             import runpy
             require((current/'IDENTITY_ONLY').is_file(), 'OMP filtering requires native mode')

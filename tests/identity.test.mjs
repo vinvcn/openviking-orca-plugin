@@ -244,3 +244,21 @@ test("Orca group membership requires the full, exact session id", async () => {
     assert.equal((await f.run({session,waitForBinding:false})).state,'off');
   }
 });
+
+test("code and ops require exact opt-in mappings, including direct workers", async () => {
+  const extra = {"代码 Bot":"code-bot","运维 Bot":"ops-bot"};
+  for (const [name,user] of Object.entries(extra)) {
+    const f = fixture();
+    for (const bot of Object.keys(extra)) f.bots[bot] = [];
+    f.bots[name].push({id:other,closed:false});
+    f.d.creator_orca_session_id = other;
+    assert.equal((await f.run()).state,"off");
+    const selected = {mapping:{...mapping,...extra}};
+    assert.equal((await f.run({...selected,session:other})).user,user);
+    assert.equal((await f.run(selected)).user,user);
+    f.phase("pending");
+    assert.equal((await f.run(selected)).user,user);
+    assert.equal((await f.run({...selected,disabledSessions:[other]})).state,"off");
+    assert.equal((await f.run({mapping:{[name]:"qa-bot"}})).state,"off");
+  }
+});

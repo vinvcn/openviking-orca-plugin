@@ -42,22 +42,49 @@ export default setup
 
 单轮任务可能在首个工具调用中用 bash 执行 `orchestration send --type worker_done`，随后派发撤销。原生补丁在这条调用前通过现有采集流程同步可见分支。仍执行原有权限检查。此时 OMP 可能只提供用户消息，不能保证包含本轮助手答复。派发结束后不会补写。其他汇报方式不保证触发提前同步。复测两名 Worker 都由 0 条变为 1 条，空闲阈值均为 1800 秒。检查时提交数为 0，未据此判定长期提取或 Worker 到 Bot 的反向召回通过。
 
+### 2026-12-24 末轮和自动提交复核
+
+上轮 6 个 Pi 会话中，4 个非空会话都已自动提交，另 2 个为空。仅 QA 的 5 条消息会话报告一次记忆写入。全栈侧同名实体有主动写入来源，不能据实体存在认定为自动提取。
+
+OMP 可能在 `message_end` 之前发起完成汇报。新版监听 `message_update`，按工具调用 ID 关联本轮已经生成的助手正文和汇报调用，在汇报发出前用原生采集通道同步。只保留文本和本次调用，不复制推理内容。尚无正文时保存结构化汇报。如果是参数明确、派发 ID 匹配的 Orca 完成命令，也将字面量 `--body` 作为助手文本交给原生提取。不会执行命令、展开变量或读取文件。未识别的格式仅保留原生工具记录。无法回收撤权后才生成的回复。流式和持久化版本使用同一采集游标键。运行 `python3 tests/native.py --omp-done` 用本机 OMP、模拟模型及服务验证汇报时撤权的情况。
+
+新安装的 `workerIdleSeconds` 默认 300，适用于 Codex 和 OMP 原生直属 Worker。范围为 300 到 604800 秒，省略或 null 跟随原生配置。上游显式禁用空闲提交时仍关闭。升级保留已有 policy.json，需在各自安装目录设置此字段。Bot 继续使用上游设置。服务端空闲调度每次扫描才会发现到期会话，提取还会产生异步延迟。核对 `last_auto_commit_at`、`pending_tokens`、`memories_extracted`、实体内容与新聊天的 `recallBlock`，分别记录各环节。父聊天也可能收到 Worker 汇报，归因时需排除其他已提交的来源。
+
+### 2026-12-24 真实双向盲测
+
+测试和全栈分别从新聊天派发 OMP Worker，使用临时原生安装，未修改 Orca 默认命令。首轮两名 Worker 都答对了各自已有的合成事实。每个新事实的产生者只调用一次 Orca 完成汇报，原始问题不携带答案。以下结果按两种身份各一次统计。
+
+| 观察项 | 第一轮 | 增加纯工具汇报正文后的复测 |
+|---|---|---|
+| 采集用户和助手各一条 | 2/2 | 2/2 |
+| 自动提交一次，待处理量归零 | 2/2 | 2/2 |
+| 长期实体代号与原始汇报完全一致 | 1/2 | 2/2 |
+| 新 Codex 聊天的召回块和答复均与原始代号一致 | 1/2 | 2/2 |
+
+首轮全栈汇报仅有工具参数，归档正确，但提取实体中的代号已变化，接收方复述了错误值。未手动更正或删除该合成记录。两次交叉身份对照均答未知，召回块均未命中对方的代号。复测使用两个新项目，两个来源会话都只有完成汇报工具调用，均能从正文和工具参数核对原值。提取完成时对应父聊天尚未提交。样本不足以估计长期准确率，未验证所有访问控制场景。重要精确标识应保留可核对的原始依据。
+
+## 代码与运维的离线预安装
+
+运行 `scripts/stage-code-ops --prefix <新目录>`。只接受新目录。生成的原生安装只列出代码 Bot 和运维 Bot，`enabled=false`、`allMappedBotChats=false`，根聊天列表为空。该命令不配置 Orca，不创建或复制凭据。离线 doctor 仅确认文件和策略结构。
+
+真实启用前应分别核对 Bot 显示名、专用身份、服务端权限和各自密钥文件。不要借用其他身份。先在新的合成聊天验收自动采集、反向召回与隔离，再考虑历史会话。若将映射合并至原有安装，注意已开启的 allMappedBotChats 会立即扩大新启动进程的覆盖范围。旧版只读入口不支持新增身份。回滚须同时恢复策略和版本，未启用的独立预安装可用 `scripts/uninstall --prefix <目录>` 归档。
+
 ## OMP 独立部署与回滚
 
 本机 Orca 使用 `omp acp`，随后可传多组 `--plugin-dir` 和一个 `--model`。入口追加 Pi 扩展，保留原参数顺序。不要用入口覆盖 PATH 中的 omp。
 
 1. 用 `prefix="$HOME/.openviking/orca-adapter-omp"` 指定独立目录，首次运行 `scripts/install --native --prefix "$prefix"`。独立安装有自己的 policy.json，停用会话时需同步维护两个安装的 disabledSessions。
 2. 保持 `isolatedAgentHomes=false`，沿用 Orca 传入的 PI_CODING_AGENT_DIR 或 OMP 默认目录。登录、扩展、模型及本地历史继续由原账号管理。两个 Bot 若使用同一账号，仍共享本地目录。OpenViking 按各自身份绑定。切换账号或目录后无法保证原 ACP 会话可恢复。
-3. 核对 bots、allowedRootSessions、disabledSessions 和 enabled。启用 allMappedBotChats 后会动态匹配两个 Bot 的未关闭单聊、群聊成员及直属 Worker。仍须保留非空的 allowedRootSessions。旧聊天恢复后可能采集历史。
+3. 核对 bots、allowedRootSessions、disabledSessions 和 enabled。启用 allMappedBotChats 后会动态匹配策略中各 Bot 的未关闭单聊、群聊成员及直属 Worker。仍须保留非空的 allowedRootSessions。旧聊天恢复后可能采集历史。
 4. 对支持 `--only-mcp` 的 OMP，可将 `ompAllowedMcpServers` 设为非空服务名数组。本机使用 `["context7"]`。这会限制目标进程从全局及项目配置加载的 MCP，其他需要保留的服务也要列入。Pi 扩展自行发现 OpenViking 工具，不需要将它列入。不要覆盖已有更严格的限制。ACP 新建、加载、恢复及分叉请求另行移除名为 orca_openviking、openviking-test、openviking-memory 的服务。不同名称的桥接和其他扩展需另行检查。默认 null 保留冲突透传行为。
 5. 运行 `scripts/doctor --prefix "$prefix"`。离线检查不会切换路由。获准启用真实采集后，在 Orca 的 OMP Command 填入 `$prefix/current/orca-omp` 展开后的绝对路径。不要附加 acp。只对新启动的进程生效。验收时分别检查工具发现、检索、采集、提交、跨会话召回和撤销。
 6. 回滚时先恢复 OMP Command 原值（本机原为空），再结束受影响的测试进程。若只做了独立安装，可用 `scripts/uninstall --prefix "$prefix"` 归档目录。升级后的版本回退使用 `scripts/rollback --prefix "$prefix"`，策略另行恢复。上述操作不撤销已写入的记忆。
 
 ## 策略
 
-安装后编辑前缀下的 policy.json。enabled 默认为 false。将目标 Bot 主会话 UUID 写入 allowedRootSessions，再设为 true。默认只有这些主会话及其直接派发的 Worker 可接入。缺少白名单或列表为空时不接入。P9 升级会保留旧策略，需手动补充此字段。将不参与的会话 UUID 写入 disabledSessions。只支持全栈工程师和测试工程师，分别映射到 orca 下的 fullstack-bot 和 qa-bot。Worker 必须匹配派发关系。只有旧只读版保留等待送达确认的限制。撤销后重新检查工具列表，重启目标进程可清除宿主缓存。
+安装后编辑前缀下的 policy.json。enabled 默认为 false。将目标 Bot 主会话 UUID 写入 allowedRootSessions，再设为 true。默认只有这些主会话及其直接派发的 Worker 可接入。缺少白名单或列表为空时不接入。P9 升级会保留旧策略，需手动补充此字段。将不参与的会话 UUID 写入 disabledSessions。原生版支持全栈工程师、测试工程师、代码 Bot 和运维 Bot，分别映射到 orca 下的 fullstack-bot、qa-bot、code-bot 和 ops-bot。旧只读版只支持前两个身份。Worker 必须匹配派发关系。只有旧只读版保留等待送达确认的限制。撤销后重新检查工具列表，重启目标进程可清除宿主缓存。
 
-正式后端固定为 http://127.0.0.1:1934/mcp 。凭据由运行时读取 ~/.openviking/orca-bridge/credentials/ 下对应的 fullstack-bot.key 或 qa-bot.key，要求当前用户拥有且组和其他用户无权限。安装不创建凭据。原生版自动采集和召回默认开启，旧只读版默认关闭。doctor 只做离线检查，不验证服务、凭据或真实派发。
+正式后端固定为 http://127.0.0.1:1934/mcp 。凭据由运行时读取 ~/.openviking/orca-bridge/credentials/ 下对应的 fullstack-bot.key、qa-bot.key、code-bot.key 或 ops-bot.key，要求当前用户拥有且组和其他用户无权限。安装不创建凭据。原生版自动采集和召回默认开启，旧只读版默认关闭。doctor 只做离线检查，不验证服务、凭据或真实派发。
 
 ### 1.1.0 动态聊天范围
 

@@ -9,10 +9,13 @@ const exec = promisify(execFile);
 const validSessionId = (x) =>
   typeof x === "string" &&
   /^(?:bot-group-member-)?[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(x);
-const pilots = new Map([
+const supported = new Map([
+  ["代码 Bot", "code-bot"],
+  ["运维 Bot", "ops-bot"],
   ["全栈工程师", "fullstack-bot"],
   ["测试工程师", "qa-bot"],
 ]);
+export const supportedUser = user => [...supported.values()].includes(user);
 const off = (reason) => ({ state: "off", allowMemory: false, reason });
 
 export async function readMapping() {
@@ -172,7 +175,7 @@ export async function resolveOrcaIdentity({
     const bots = Object.entries(mapping ?? (await readMapping()));
     if (
       !bots.length ||
-      bots.some(([b, u]) => !pilots.has(b) || pilots.get(b) !== u)
+      bots.some(([b, u]) => !supported.has(b) || supported.get(b) !== u)
     )
       return off("mapping");
     let candidate;

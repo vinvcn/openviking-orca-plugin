@@ -1,5 +1,6 @@
 """Run only inside a disposable installation with simulated identity and backend."""
 
+import io
 import shlex
 
 exec(open("overlay-worker.py").read().split("for host in sys.argv")[0])
@@ -10,6 +11,20 @@ model_requests = []
 injected = []
 pending_first = "--worker-pending" in sys.argv
 ready_echo = threading.Event()
+omp_done = "--omp-done" in sys.argv
+batches = []
+sent_report = threading.Event()
+if omp_done:
+    post = Mock.do_POST
+
+    def observe_batch(handler):
+        if handler.path.endswith("/messages/batch"):
+            body = handler.rfile.read(int(handler.headers["Content-Length"]))
+            batches.append(body)
+            handler.rfile = io.BytesIO(body)
+        post(handler)
+
+    Mock.do_POST = observe_batch
 
 
 class Model(BaseHTTPRequestHandler):
@@ -34,10 +49,31 @@ class Model(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         if self.path.endswith("chat/completions"):
-            for delta, reason in [
+            chunks = [
                 ({"role": "assistant", "content": "OK"}, None),
                 ({}, "stop"),
-            ]:
+            ]
+            if omp_done and json.loads(data).get("tools") and not sent_report.is_set():
+                sent_report.set()
+                cmd = f"'{h}/fixture-cli' orchestration send --type worker_done --dispatch-id d --body 'Synthetic report ORCA-4891'"
+                call = dict(
+                    index=0,
+                    id="call_done",
+                    type="function",
+                    function=dict(name="bash", arguments=json.dumps(dict(command=cmd))),
+                )
+                chunks = [
+                    (
+                        {
+                            "role": "assistant",
+                            "content": "Synthetic report ORCA-4891-TEXT",
+                        },
+                        None,
+                    ),
+                    ({"tool_calls": [call]}, None),
+                    ({}, "tool_calls"),
+                ]
+            for delta, reason in chunks:
                 obj = dict(
                     id="local",
                     object="chat.completion.chunk",
@@ -351,7 +387,24 @@ if "omp" in sys.argv:
     model_requests.clear()
     injected.clear()
     calls.clear()
-    h, env = config("omp-events", qa, fixture())
+    owners = {"--code": ("代码 Bot", "code-bot"), "--ops": ("运维 Bot", "ops-bot")}
+    project = next((owners[arg] for arg in sys.argv if arg in owners), None)
+    candidate = fixture()
+    owner = "qa-bot"
+    if project:
+        assert omp_done and native
+        name, owner = project
+        candidate["mapping"] = {name: owner}
+        candidate["chats"] = {name: [dict(id=qa, closed=False)]}
+    h, env = config("omp-events", worker if omp_done else qa, candidate)
+    if omp_done:
+        env["ORCA_TERMINAL_HANDLE"] = "fixture"
+        cli = h / "fixture-cli"
+        cli.write_text(
+            '#!/bin/sh\nmv "$HOME/revoked" "$HOME/fixture"\ntouch "$HOME/reported"\n'
+        )
+        cli.chmod(0o700)
+        (h / "revoked").write_text(json.dumps(dict(candidate, workers=[])))
     agent = h / ".omp/agent"
     agent.mkdir(parents=True)
     (agent / "models.yml").write_text(
@@ -378,12 +431,51 @@ if "omp" in sys.argv:
     (agent / "config.yml").write_text(
         "modelRoles:\n  default: localtest/fixture\ncompaction:\n  keepRecentTokens: 256\n  autoContinue: false\n"
     )
-    p = launch([str(root / "orca-omp"), "acp"])
+    if omp_done:
+        with (agent / "config.yml").open("a") as settings:
+            settings.write("tools:\n  approvalMode: yolo\n")
+    cwd = h
+    if project:
+        cwd = h / "workspace"
+        plugins = cwd / ".omp/extensions"
+        plugins.mkdir(parents=True)
+        entry = json.dumps(str(root / "omp-worker.mjs"))
+        (plugins / "openviking.ts").write_text(
+            f"import setup from {entry}; export default setup"
+        )
+        p = sp.Popen(
+            ["omp", "acp"],
+            cwd=cwd,
+            env=env,
+            stdin=-1,
+            stdout=-1,
+            stderr=open(h / "err", "w"),
+            bufsize=0,
+        )
+    else:
+        p = launch([str(root / "orca-omp"), "acp"])
     try:
         rpc(1, "initialize", dict(protocolVersion=1, clientCapabilities={}))
-        session = rpc(2, "session/new", dict(cwd=str(h), mcpServers=[]))
+        session = rpc(2, "session/new", dict(cwd=str(cwd), mcpServers=[]))
         print("ACP session", list(session), events(), flush=True)
 
+        if omp_done:
+            rpc(
+                4,
+                "session/prompt",
+                dict(
+                    sessionId=session["sessionId"],
+                    prompt=[
+                        dict(type="text", text="Report the synthetic release result.")
+                    ],
+                ),
+            )
+            assert (h / "reported").exists(), events()
+            print("Worker batch sizes", [len(b) for b in batches], flush=True)
+            assert len(batches) == 1 and batches[0].count(b"ORCA-4891-TEXT") == 1
+            assert all(u == owner and a == "orca" for _, u, a, _ in calls)
+            print("Verified synthetic Worker", owner, flush=True)
+            sys.exit(0)
         rpc(
             4,
             "session/prompt",

@@ -148,7 +148,7 @@ def select(agent,args,env,*,runtime=None):
         raw=subprocess.run(['node',str(ROOT/'start.mjs')],env=env,stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=2,check=True)
         plan=json.loads(raw.stdout)
-        if plan.get('state') not in ('pending','bound') or plan.get('user') not in ('fullstack-bot','qa-bot'):
+        if plan.get('state') not in ('pending','bound') or plan.get('user') not in ('fullstack-bot','qa-bot','code-bot','ops-bot'):
             return args
         policy = json.loads((PREFIX/'policy.json').read_text())
         qa_bot = agent=='codex' and plan.get('role')=='bot' and plan['user']=='qa-bot'

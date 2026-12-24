@@ -12,7 +12,7 @@ export default async function setupWorker(pi) {
     timeout: 3000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
   }))
   if (plan.state !== 'bound' || plan.role !== 'worker' || !plan.root || !plan.dispatch ||
-      !['qa-bot', 'fullstack-bot'].includes(plan.user)) return
+      !['qa-bot', 'fullstack-bot', 'code-bot', 'ops-bot'].includes(plan.user)) return
   Object.assign(env, {
     OV_ORCA_ROOT: plan.root, OV_ORCA_DISPATCH: plan.dispatch, OV_ORCA_USER: plan.user,
     OPENVIKING_URL: 'http://127.0.0.1:1934', OPENVIKING_HOOK_SOURCE: 'omp'

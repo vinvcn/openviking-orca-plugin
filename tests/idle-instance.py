@@ -19,7 +19,36 @@ from urllib.request import ProxyHandler, Request, build_opener
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--live-models", action="store_true")
 parser.add_argument("--worker-roundtrip", action="store_true")
+parser.add_argument(
+    "--quality", action="store_true", help="emit synthetic stage results"
+)
+parser.add_argument("--source", choices=["OMP", "Codex"])
+parser.add_argument(
+    "--case",
+    choices=["release", "decision", "preference", "correction"],
+    default="release",
+)
 options = parser.parse_args()
+if options.source and not options.quality:
+    parser.error("--source requires --quality")
+if options.quality:
+    if options.worker_roundtrip:
+        parser.error("quality uses a fresh single-project instance")
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "monitoring"))
+    from score import contains_tag, identifiers
+
+
+reported = set()
+
+
+def evidence(**metrics):
+    if options.quality and not reported.issuperset(metrics):
+        reported.update(metrics)
+        print("QUALITY " + json.dumps(metrics), flush=True)
+
+
 live = options.live_models
 root = Path(__file__).resolve().parents[1]
 opener = build_opener(ProxyHandler({}))
@@ -81,6 +110,7 @@ def close():
 project = "合成项目星榆" + secrets.token_hex(3).upper()
 tag = "QA-" + secrets.token_hex(8).upper()
 seen = []
+contexts = []
 
 
 class Model(BaseHTTPRequestHandler):
@@ -89,17 +119,39 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        text = json.dumps(data.get("input"), ensure_ascii=False)
+        messages = data.get("input", data.get("messages", []))
+        text = json.dumps(messages, ensure_ascii=False)
+        if options.source:
+            import re
+
+            for m in re.finditer(r"QA-[A-Za-z0-9_-]+", text):
+                if len(contexts) < 8:
+                    contexts.append(text[max(0, m.start() - 300) : m.end() + 200])
         seen.append(
             (
-                tag in text,
+                contains_tag(text, tag) if options.quality else tag in text,
                 project in text,
-                any(tag in str(x) for x in data["input"] if x.get("role") == "user"),
+                any(tag in str(x) for x in messages if x.get("role") == "user"),
             )
         )
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if self.path.endswith("chat/completions"):
+            for delta, reason in [
+                ({"role": "assistant", "content": "合成验证已完成。"}, None),
+                ({}, "stop"),
+            ]:
+                chunk = {
+                    "id": "local",
+                    "object": "chat.completion.chunk",
+                    "created": 123,
+                    "model": "fixture",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                }
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         for k, obj in [
             ("response.created", {"response": {"id": "r1"}}),
             (
@@ -197,9 +249,12 @@ def exercise():
                 last = status
             if elapsed > 20 or idle == 300:
                 assert idle == 300 and status[0] == 2
+                evidence(captured=True)
                 if not live:
                     assert tid in rpc(10, "thread/loaded/list")["data"]
                     return
+            if status[2] and meta.get("last_auto_commit_at"):
+                evidence(committed=True)
             if status[2] and extracted:
                 assert elapsed >= 290 and status[2] == 1
                 break
@@ -211,11 +266,15 @@ def exercise():
         )  # Allow asynchronous vector indexing before the single blind prompt.
         assert p.poll() is None
         assert tid in rpc(10, "thread/loaded/list")["data"]
+        if options.quality:
+            entities = work / "data/viking/orca/user/qa-bot/memories/entities"
+            evidence(**identifiers(entities, project, tag))
         other = rpc(9, "thread/start", cwd=str(h), ephemeral=False)["thread"]["id"]
         assert tid != other
         turn(other, f"{project}的正式发布代号是什么？不确定请回答未知。")
         assert p.poll() is None
         print("marker, project, marker in user input", seen, flush=True)
+        evidence(recalled=seen == [(True, True, True), (True, True, False)])
         assert seen == [(True, True, True), (True, True, False)]
         print("PASS: recall during first thread lifetime", flush=True)
     finally:
@@ -224,7 +283,7 @@ def exercise():
         server.server_close()
 
 
-def worker_client(role, prompt):
+def prepare_client(role):
     global h
     h = work / str(uuid.uuid4())
     h.mkdir()
@@ -262,6 +321,177 @@ def worker_client(role, prompt):
     plan = json.loads(sp.check_output(["node", release / "start.mjs"], env=env, cwd=h))
     assert plan == expected
     print("bound", role, plan["user"], flush=True)
+    return data, target
+
+
+def omp_turn(prompt):
+    global server, p
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    agent = h / ".omp/agent"
+    agent.mkdir(parents=True)
+    url = f"http://127.0.0.1:{server.server_port}/v1"
+    provider = {
+        "baseUrl": url,
+        "api": "openai-completions",
+        "apiKey": "fixture",
+        "models": [
+            {
+                "id": "fixture",
+                "name": "fixture",
+                "contextWindow": 64000,
+                "maxTokens": 4000,
+            }
+        ],
+    }
+    (agent / "models.yml").write_text(
+        json.dumps({"providers": {"localtest": provider}})
+    )
+    (agent / "config.yml").write_text("modelRoles:\n  default: localtest/fixture\n")
+    cwd = h / "workspace"
+    plugins = cwd / ".omp/extensions"
+    plugins.mkdir(parents=True)
+    (plugins / "openviking.ts").write_text(
+        "export {default} from " + json.dumps(str(release / "omp-worker.mjs"))
+    )
+    local = dict(
+        env,
+        PI_CODING_AGENT_DIR=str(agent),
+        OMP_SKIP_VERSION_CHECK="1",
+        XDG_CONFIG_HOME=str(h / ".config"),
+        OPENVIKING_HOOK_SOURCE="omp",
+    )
+    p = sp.Popen(
+        ["omp", "acp"], cwd=cwd, env=local, stdin=-1, stdout=-1, stderr=-3, bufsize=0
+    )
+    rpc(1, "initialize", protocolVersion=1, clientCapabilities={})
+    session = rpc(2, "session/new", cwd=str(cwd), mcpServers=[])
+    rpc(
+        3,
+        "session/prompt",
+        sessionId=session["sessionId"],
+        prompt=[{"type": "text", "text": prompt}],
+    )
+
+
+def cross_turn(host, prompt):
+    prepare_client("worker" if host == "OMP" else "bot")
+    seen.clear()
+    contexts.clear()
+    if host == "OMP":
+        omp_turn(prompt)
+    else:
+        start()
+        turn(tid, prompt)
+
+
+def finish_client():
+    close()
+    server.shutdown()
+    server.server_close()
+
+
+def cross_quality():
+    from score import assess, blind, documents, scenario
+
+    source = options.source
+    reader = "OMP" if source == "Codex" else "Codex"
+    fact, question = scenario(options.case, project, tag)
+    user = work / "data/viking/orca/user/qa-bot"
+    try:
+        cross_turn(source, fact)
+        assert any(x[0] and x[1] for x in seen)
+        started = time.monotonic()
+        while True:
+            elapsed = time.monotonic() - started
+            files = list(
+                (user / "sessions").glob(
+                    ("pi-" if source == "OMP" else "cx-") + "*/.meta.json"
+                )
+            )
+            meta = (
+                get("/api/v1/sessions/" + files[0].parent.name)["result"]
+                if len(files) == 1
+                else {}
+            )
+            if (
+                meta.get("total_message_count") == 2
+                and (meta.get("auto_commit_policy") or {}).get("idle_timeout_seconds")
+                == 300
+            ):
+                evidence(captured=True)
+                if not live:
+                    break
+                if (
+                    meta.get("last_auto_commit_at")
+                    and meta["commit_count"] == 1
+                    and elapsed >= 290
+                ):
+                    evidence(committed=True)
+                    if (meta.get("memories_extracted") or {}).get("total"):
+                        time.sleep(15)
+                        break
+            elif elapsed > 40:
+                raise RuntimeError(
+                    (
+                        "capture",
+                        len(files),
+                        meta.get("total_message_count"),
+                        meta.get("auto_commit_policy"),
+                    )
+                )
+            if elapsed > 520:
+                raise TimeoutError("commit or extraction")
+            time.sleep(2)
+        if live:
+            memory = user / "memories"
+            judge_path = Path.home() / ".openviking/orca-monitoring/judge.json"
+            if judge_path.exists() and (
+                judge_path.is_symlink()
+                or judge_path.stat().st_uid != os.getuid()
+                or judge_path.stat().st_mode & 0o077
+            ):
+                raise PermissionError("Require private judge configuration")
+            config = (
+                json.loads(judge_path.read_text())
+                if judge_path.is_file()
+                else original["vlm"]
+            )
+            result = assess(memory, project, tag, fact, config)
+            evidence(**result)
+            if os.environ.get("OV_SAMPLE_PATH"):
+                sample = Path(os.environ["OV_SAMPLE_PATH"])
+                with sample.open("x") as out:
+                    json.dump(
+                        {
+                            "fact": fact,
+                            "memories": [x[:4000] for x in list(documents(memory))[:6]],
+                        },
+                        out,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+    finally:
+        finish_client()
+    assert tag not in question
+    try:
+        cross_turn(reader, question)
+        assert any(x[1] for x in seen)
+        if live:
+            evidence(recalled=any(x[0] and x[1] for x in seen))
+            answer = (
+                blind(original["vlm"], question, contexts) if contexts else "UNKNOWN"
+            )
+            evidence(answered=answer == tag)
+        else:
+            assert not any(x[0] for x in seen)
+            print("PASS isolated capture and blind negative", source, reader)
+    finally:
+        finish_client()
+
+
+def worker_client(role, prompt):
+    data, target = prepare_client(role)
     start()
     try:
         turn(tid, prompt)
@@ -408,6 +638,8 @@ with tempfile.TemporaryDirectory(prefix="ov-idle-") as tmp:
             "autoCapture:true,autoRecall:true,commitIdleSeconds:300",
         )
     )
+    omp_entry = release / "omp-worker.mjs"
+    omp_entry.write_text(omp_entry.read_text().replace("http://127.0.0.1:1934", base))
     wrapper = release / "overlay-wrapper.py"
     wrapper.write_text(
         wrapper.read_text()
@@ -459,7 +691,9 @@ with tempfile.TemporaryDirectory(prefix="ov-idle-") as tmp:
             try:
                 get("/health")
                 print("temporary service ready", flush=True)
-                if options.worker_roundtrip:
+                if options.source:
+                    cross_quality()
+                elif options.worker_roundtrip:
                     worker_roundtrip()
                 else:
                     exercise()

@@ -41,7 +41,7 @@ OMP 已配置旧桥接时，参见[OMP 独立部署与回滚](docs/operations.md
 
 ## 会话覆盖与历史兼容
 
-默认关闭。先按[部署指南](docs/operations.md)配置身份映射、服务凭据和启动入口，再启用目标会话。当前支持全栈工程师和测试工程师，以及经 Orca 验证的直属 Worker。
+默认关闭。先按[部署指南](docs/operations.md)配置身份映射、服务凭据和启动入口，再启用目标会话。默认映射全栈工程师和测试工程师，原生版另支持显式加入代码 Bot 与运维 Bot。四种身份均需独立核验直属 Worker。用 `scripts/stage-code-ops --prefix <新目录>` 可生成[关闭状态的预安装](docs/operations.md#代码与运维的离线预安装)。
 
 | 场景 | 配置 |
 | --- | --- |
@@ -62,3 +62,7 @@ P19 合成项目自动召回仍为实验功能。真实 Worker 首轮未通过�
 ## 本地发布
 
 在干净的 Git 工作区运行 `scripts/package`。脚本将 HEAD 的已跟踪文件打包到 dist，生成 SHA-256 校验文件，解包后在临时目录验证安装、升级和回滚。校验命令为 `cd dist && sha256sum -c orca-openviking-1.1.0.tar.gz.sha256`。不切换常驻入口。
+
+## 记忆质量观测
+
+[本机看板、隔离验收与新 Bot 使用说明](docs/memory-quality.md)
